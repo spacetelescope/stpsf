@@ -23,7 +23,7 @@ env:
 
 jobs:
   retrieve_cache:
-    uses: spacetelescope/stpsf/.github/workflows/retrieve_cache.yml@2b1798d0171e9c307825e5e42dc889fa46d0eef4 # setup retrieve_cache with development or latest_release
+    uses: spacetelescope/stpsf/.github/workflows/retrieve_cache.yml@677eac9b31c9e158f226c60d4909f426b55cfdc4 # setup retrieve_cache with development or latest_release
     with:
       dataset_type: development   # or latest_release
   check:
