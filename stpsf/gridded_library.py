@@ -14,6 +14,12 @@ import stpsf.detectors
 _log = logging.getLogger('stpsf')
 
 
+def _det_yx_card(index, xy):
+    """Header card (value, comment) of the DET_YX{index} keyword for a PSF at detector position xy = (x, y)."""
+    x, y = xy
+    return (str((float(y), float(x))), f"The #{index} PSF's (y,x) detector pixel position")
+
+
 class CreatePSFLibrary:
     # Class variables for NIRCam short vs long wave information:
     nrca_short_filters = [
@@ -285,18 +291,20 @@ class CreatePSFLibrary:
 
         """
         add_distortion = getattr(self, 'add_distortion', False)
+        # Roman PSFs natively include distortion; their *DIST extensions always carry charge diffusion (and IPC)
+        use_dist_ext = add_distortion or self.webb.telescope == 'Roman'
 
         # Set output mode and extension to use
         if self.use_detsampled_psf is True:
             self.webb.options['output_mode'] = 'Detector sampled image'
             self.oversample = 1
-            if add_distortion:
+            if use_dist_ext:
                 ext = 'DET_DIST'
             else:
                 ext = 'DET_SAMP'
         elif self.use_detsampled_psf is False:
             self.webb.options['output_mode'] = 'Oversampled image'
-            if add_distortion:
+            if use_dist_ext:
                 ext = 'OVERDIST'
             else:
                 ext = 'OVERSAMP'
@@ -330,16 +338,15 @@ class CreatePSFLibrary:
                 if self.verbose is True:
                     print(f'    Position {i + 1}/{len(self.location_list)}: {loc} pixels')
 
-                add_ipc_gridded = (
-                    False  # add variable to keep track of if this function locally changed the user's IPC input
-                )
                 # Deactivate IPC corrections, if any, before calc_psf as we are applying them later
-                if self.webb.options.get('add_ipc', True):
+                orig_add_ipc = self.webb.options.get('add_ipc', True)
+                add_ipc_gridded = bool(orig_add_ipc)
+                if add_ipc_gridded:
                     self.webb.options['add_ipc'] = False
-                    add_ipc_gridded = True  # we should reset the IPC flag below, after computing the PSF
 
                 # Create PSF
                 psf = self.webb.calc_psf(**self._kwargs)
+                self.webb.options['add_ipc'] = orig_add_ipc  # restore the user's value for the IPC option
                 if self.verbose is True:
                     cntrd = poppy.measure_centroid(psf)
                     print(f'    Position {i + 1}/{len(self.location_list)} centroid: {cntrd}')
@@ -348,9 +355,8 @@ class CreatePSFLibrary:
                 psf[ext].data = astropy.convolution.convolve(psf[ext].data, kernel)
 
                 # Convolve PSF with a model for interpixel capacitance
-                if add_distortion and add_ipc_gridded:
+                if use_dist_ext and add_ipc_gridded:
                     stpsf.detectors.apply_detector_ipc(psf, extname=ext)
-                    self.webb.options['add_ipc'] = True  # restore the user's value for the IPC option
 
                 # Add PSF to 5D array
                 psf_arr[i, :, :] = psf[ext].data
@@ -391,10 +397,7 @@ class CreatePSFLibrary:
                 if self.fov_pixels % 2 == 0:
                     loc += 0.5  # even arrays must be at a half pixel
 
-                meta[f'DET_YX{h}'] = (
-                    str((float(loc[1]), float(loc[0]))),
-                    f"The #{h} PSF's (y,x) detector pixel position",
-                )
+                meta[f'DET_YX{h}'] = _det_yx_card(h, loc)
 
             meta['NUM_PSFS'] = (self.num_psfs, 'The total number of fiducial PSFs')
 
@@ -445,6 +448,13 @@ class CreatePSFLibrary:
 
             # Create GriddedPSFModel object
             model = self.to_model(psf_arr, meta)
+
+            # GriddedPSFModel sorts its planes and its grid_xypos by (y, x), so model.data is no
+            # longer in the order of self.location_list.  Number the DET_YX keywords in the order
+            # of the planes, so that plane i of the saved file is the PSF at DET_YX{i}.
+            for h, xy in enumerate(model.grid_xypos):
+                meta[f'DET_YX{h}'] = _det_yx_card(h, xy)
+                model.meta[f'det_yx{h}'] = meta[f'DET_YX{h}']
 
             # Append data/objects to lists as needed
             model_list.append(model)
