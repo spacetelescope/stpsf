@@ -167,6 +167,71 @@ def test_source_offset_parameter_types(npix=5):
     assert np.allclose(psf_bare_floats, psf_polar_pixels_rad), "equivalent offsets in Cartesian and polar coords in pixels + radians should agree"
 
 
+def test_source_offset_unit_combinations():
+    """Test that source offsets can be specified in allowed units and coordinate
+    systems while also triggering expected errors for unintended combinations
+    and units.
+    """
+    inst = stpsf_core.instrument('NIRISS')  # instrument choice shouldn't matter
+
+    # list eligible source offset key suffixes, then test relevant combinations
+    cart_keys = ('x', 'y')
+    rad_keys = ('r', 'theta')
+    all_keys = cart_keys + rad_keys
+    option_keys = [(k1, k2) for k1 in all_keys for k2 in all_keys
+                   if k1 != k2
+                   # since get_optical_system() checks x before y and r before
+                   # theta, mandate they appear in that order when together
+                   and not (k1 == 'y' and k2 == 'x')
+                   # save iterations by not redoing (theta, _) checks when
+                   # all (_, theta) are already covered in earlier iterations
+                   and not k1 == 'theta']
+
+    # list eligible soruce offset values with no/eligible/ineligible units,
+    # then test relevant combinations
+    # (theta accepts degree-like units, so pixel *and* kg are ineligible for it)
+    units = [1, u.arcsec, u.pixel, u.kg]
+    unit_values = [(1.3 * un1, 2.1 * un2) for un1 in units for un2 in units]
+
+    # merge key suffixes and values into list of dicts over which to loop
+    options = [{'unit': u, 'key': k} for k in option_keys for u in unit_values]
+
+    for opt in options:
+        inst.options[f"source_offset_{opt['key'][0]}"] = opt['unit'][0]
+        inst.options[f"source_offset_{opt['key'][1]}"] = opt['unit'][1]
+
+        # test refusal of mixed cartesian and pixel keys
+        if ((opt['key'][0] in cart_keys and opt['key'][1] in rad_keys)
+            or (opt['key'][0] in rad_keys and opt['key'][1] in cart_keys)
+           ):
+            with pytest.raises(ValueError,
+                               match=r'Offset specified in both cartesian .+'):
+                inst.get_optical_system()
+        # test refusal of ineligible value units
+        elif (isinstance(opt['unit'][0], u.Quantity)
+              and opt['unit'][0].unit == u.kg
+             ):
+            with pytest.raises(ValueError,
+                               match=rf"source_offset_{opt['key'][0]} units must be .+"):
+                inst.get_optical_system()
+        # same as above, with extra test for theta (always the last key)
+        elif (isinstance(opt['unit'][1], u.Quantity)
+              and (opt['unit'][1].unit == u.kg
+                   or (opt['key'][1] == 'theta'
+                       and opt['unit'][1].unit == u.pix))
+             ):
+            with pytest.raises(ValueError,
+                               match=rf"source_offset_{opt['key'][1]} units must be .+"):
+                inst.get_optical_system()
+        # test acceptable key/value combinations
+        else:
+            optsys = inst.get_optical_system()
+
+        # remove this iteration's source_offset keys so inst can be reused
+        inst.options.pop(f"source_offset_{opt['key'][0]}")
+        inst.options.pop(f"source_offset_{opt['key'][1]}")
+
+
 # ------------------ generic infrastructure tests ----------------
 
 
