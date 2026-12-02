@@ -3,6 +3,8 @@ import os
 
 import numpy as np
 import poppy
+import pytest
+import astropy.units as u
 
 from .. import stpsf_core
 from .test_errorhandling import _exception_message_starts_with
@@ -124,6 +126,110 @@ def do_test_source_offset(iname, distance=0.5, nsteps=1, theta=0.0, tolerance=0.
         assert deltax < (si.pixelscale * tolerance)
         _log.info(f'   Y offset:\t{deltay:.3f}\t\tTolerance:\t{si.pixelscale * tolerance:.3f}')
         assert deltay < (si.pixelscale * tolerance)
+
+
+def test_source_offset_parameter_types(npix=5):
+    """ Test various equivalent ways of specifying a source offset:
+    either in Cartesian or polar coordinates, as bare floats or as Quantities in angular or pixel units
+    """
+    nrc = stpsf_core.NIRCam()
+    nrc.include_si_wfe = False  # small optimization for a faster test runtime
+    nrc.pupilopd = None
+    offset_keys = ['source_offset_x', 'source_offset_y', 'source_offset_r', 'source_offset_theta']
+
+    def calc_with_offset(**offset_options):
+        # Reuse one instance (its cached optical system / bandpass weights make repeat calls ~10x faster),
+        # clearing any offset settings from the previous configuration first.
+        for key in offset_keys:
+            nrc.options.pop(key, None)
+        nrc.options.update(offset_options)
+        return nrc.calc_psf(nlambda=1, fov_pixels=npix, add_distortion=False)[0].data
+
+    psf_centered = calc_with_offset()
+    psf_bare_floats = calc_with_offset(source_offset_x=0.1, source_offset_y=-0.1)
+    assert not np.allclose(psf_centered, psf_bare_floats), "offset should visibly move the PSF"
+
+    psf_cartesian_arcsec = calc_with_offset(source_offset_x=0.1*u.arcsec, source_offset_y=-0.1*u.arcsec)
+    assert np.allclose(psf_bare_floats, psf_cartesian_arcsec), "bare floats and arcsec offsets should agree"
+
+    psf_cartesian_pixels = calc_with_offset(source_offset_x=0.1/nrc.pixelscale*u.pixel,
+                                            source_offset_y=-0.1/nrc.pixelscale*u.pixel)
+    assert np.allclose(psf_bare_floats, psf_cartesian_pixels), "equivalent offsets in arcsec or pixels should agree"
+
+    psf_polar_arcsec_deg = calc_with_offset(source_offset_r=np.sqrt(2)*0.1*u.arcsec, source_offset_theta=-135*u.deg)
+    assert np.allclose(psf_bare_floats, psf_polar_arcsec_deg), "equivalent offsets in Cartesian and polar coords in arcsec should agree"
+
+    psf_polar_bare_float = calc_with_offset(source_offset_r=np.sqrt(2)*0.1, source_offset_theta=-135)
+    assert np.allclose(psf_bare_floats, psf_polar_bare_float), "equivalent offsets in Cartesian and polar coords as bare floats should agree"
+
+    psf_polar_pixels_rad = calc_with_offset(source_offset_r=np.sqrt(2)*0.1/nrc.pixelscale*u.pixel,
+                                            source_offset_theta=-0.75*np.pi*u.radian)
+    assert np.allclose(psf_bare_floats, psf_polar_pixels_rad), "equivalent offsets in Cartesian and polar coords in pixels + radians should agree"
+
+
+def test_source_offset_unit_combinations():
+    """Test that source offsets can be specified in allowed units and coordinate
+    systems while also triggering expected errors for unintended combinations
+    and units.
+    """
+    inst = stpsf_core.instrument('NIRISS')  # instrument choice shouldn't matter
+
+    # list eligible source offset key suffixes, then test relevant combinations
+    cart_keys = ('x', 'y')
+    rad_keys = ('r', 'theta')
+    all_keys = cart_keys + rad_keys
+    option_keys = [(k1, k2) for k1 in all_keys for k2 in all_keys
+                   if k1 != k2
+                   # since get_optical_system() checks x before y and r before
+                   # theta, mandate they appear in that order when together
+                   and not (k1 == 'y' and k2 == 'x')
+                   # save iterations by not redoing (theta, _) checks when
+                   # all (_, theta) are already covered in earlier iterations
+                   and not k1 == 'theta']
+
+    # list eligible soruce offset values with no/eligible/ineligible units,
+    # then test relevant combinations
+    # (theta accepts degree-like units, so pixel *and* kg are ineligible for it)
+    units = [1, u.arcsec, u.pixel, u.kg]
+    unit_values = [(1.3 * un1, 2.1 * un2) for un1 in units for un2 in units]
+
+    # merge key suffixes and values into list of dicts over which to loop
+    options = [{'unit': u, 'key': k} for k in option_keys for u in unit_values]
+
+    for opt in options:
+        inst.options[f"source_offset_{opt['key'][0]}"] = opt['unit'][0]
+        inst.options[f"source_offset_{opt['key'][1]}"] = opt['unit'][1]
+
+        # test refusal of mixed cartesian and pixel keys
+        if ((opt['key'][0] in cart_keys and opt['key'][1] in rad_keys)
+            or (opt['key'][0] in rad_keys and opt['key'][1] in cart_keys)
+           ):
+            with pytest.raises(ValueError,
+                               match=r'Offset specified in both cartesian .+'):
+                inst.get_optical_system()
+        # test refusal of ineligible value units
+        elif (isinstance(opt['unit'][0], u.Quantity)
+              and opt['unit'][0].unit == u.kg
+             ):
+            with pytest.raises(ValueError,
+                               match=rf"source_offset_{opt['key'][0]} units must be .+"):
+                inst.get_optical_system()
+        # same as above, with extra test for theta (always the last key)
+        elif (isinstance(opt['unit'][1], u.Quantity)
+              and (opt['unit'][1].unit == u.kg
+                   or (opt['key'][1] == 'theta'
+                       and opt['unit'][1].unit == u.pix))
+             ):
+            with pytest.raises(ValueError,
+                               match=rf"source_offset_{opt['key'][1]} units must be .+"):
+                inst.get_optical_system()
+        # test acceptable key/value combinations
+        else:
+            optsys = inst.get_optical_system()
+
+        # remove this iteration's source_offset keys so inst can be reused
+        inst.options.pop(f"source_offset_{opt['key'][0]}")
+        inst.options.pop(f"source_offset_{opt['key'][1]}")
 
 
 # ------------------ generic infrastructure tests ----------------
