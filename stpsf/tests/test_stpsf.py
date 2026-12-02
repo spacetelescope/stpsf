@@ -4,6 +4,7 @@ import os
 import numpy as np
 import poppy
 import pytest
+import astropy.units as u
 
 from .. import stpsf_core
 from .test_errorhandling import _exception_message_starts_with
@@ -125,6 +126,45 @@ def do_test_source_offset(iname, distance=0.5, nsteps=1, theta=0.0, tolerance=0.
         assert deltax < (si.pixelscale * tolerance)
         _log.info(f'   Y offset:\t{deltay:.3f}\t\tTolerance:\t{si.pixelscale * tolerance:.3f}')
         assert deltay < (si.pixelscale * tolerance)
+
+
+def test_source_offset_parameter_types(npix=5):
+    """ Test various equivalent ways of specifying a source offset:
+    either in Cartesian or polar coordinates, as bare floats or as Quantities in angular or pixel units
+    """
+    nrc = stpsf_core.NIRCam()
+    nrc.include_si_wfe = False  # small optimization for a faster test runtime
+    nrc.pupilopd = None
+    offset_keys = ['source_offset_x', 'source_offset_y', 'source_offset_r', 'source_offset_theta']
+
+    def calc_with_offset(**offset_options):
+        # Reuse one instance (its cached optical system / bandpass weights make repeat calls ~10x faster),
+        # clearing any offset settings from the previous configuration first.
+        for key in offset_keys:
+            nrc.options.pop(key, None)
+        nrc.options.update(offset_options)
+        return nrc.calc_psf(nlambda=1, fov_pixels=npix, add_distortion=False)[0].data
+
+    psf_centered = calc_with_offset()
+    psf_bare_floats = calc_with_offset(source_offset_x=0.1, source_offset_y=-0.1)
+    assert not np.allclose(psf_centered, psf_bare_floats), "offset should visibly move the PSF"
+
+    psf_cartesian_arcsec = calc_with_offset(source_offset_x=0.1*u.arcsec, source_offset_y=-0.1*u.arcsec)
+    assert np.allclose(psf_bare_floats, psf_cartesian_arcsec), "bare floats and arcsec offsets should agree"
+
+    psf_cartesian_pixels = calc_with_offset(source_offset_x=0.1/nrc.pixelscale*u.pixel,
+                                            source_offset_y=-0.1/nrc.pixelscale*u.pixel)
+    assert np.allclose(psf_bare_floats, psf_cartesian_pixels), "equivalent offsets in arcsec or pixels should agree"
+
+    psf_polar_arcsec_deg = calc_with_offset(source_offset_r=np.sqrt(2)*0.1*u.arcsec, source_offset_theta=-135*u.deg)
+    assert np.allclose(psf_bare_floats, psf_polar_arcsec_deg), "equivalent offsets in Cartesian and polar coords in arcsec should agree"
+
+    psf_polar_bare_float = calc_with_offset(source_offset_r=np.sqrt(2)*0.1, source_offset_theta=-135)
+    assert np.allclose(psf_bare_floats, psf_polar_bare_float), "equivalent offsets in Cartesian and polar coords as bare floats should agree"
+
+    psf_polar_pixels_rad = calc_with_offset(source_offset_r=np.sqrt(2)*0.1/nrc.pixelscale*u.pixel,
+                                            source_offset_theta=-0.75*np.pi*u.radian)
+    assert np.allclose(psf_bare_floats, psf_polar_pixels_rad), "equivalent offsets in Cartesian and polar coords in pixels + radians should agree"
 
 
 # ------------------ generic infrastructure tests ----------------
