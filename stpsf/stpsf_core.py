@@ -233,6 +233,59 @@ class SpaceTelescopeInstrument(poppy.instrument.Instrument):
         self._detectors = {}
         self._detector = None
         self._detector_npixels = 2048
+        self._pupil_npix = None  # None = use pupil files at their native sampling
+
+    def configure_pupil_sampling(self, npix=None):
+        """Resample the pupil and OPD arrays to a different number of pixels across.
+
+        Very wide PSFs (e.g. > ~1000 pixels across) can show aliasing artifacts due to the finite sampling of the
+        pupil. Setting a larger pupil sampling avoids this, at the cost of memory and computation time. The pupil
+        transmission and OPD maps are interpolated with a cubic spline when loaded. Note that this cannot recover
+        information beyond the Nyquist limit of the original pupil files, but it does avoid aliasing wrap-around.
+
+        Parameters
+        ----------
+        npix : int or None
+            Number of pixels across the pupil array. Must be a power of 2, no larger than 16384.
+            None (the default) restores the native sampling of the pupil files.
+        """
+
+        MAX_PUPIL_NPIX = 16384   # Semi arbitrary
+
+        if npix is not None:
+            if isinstance(npix, bool) or not isinstance(npix, (int, np.integer)):
+                raise TypeError(f'npix must be an integer power of 2 or None, got {npix!r}')
+            if npix < 2 or npix & (npix - 1):
+                raise ValueError(f'npix must be a power of 2, got {npix}')
+            if npix > MAX_PUPIL_NPIX:
+                raise ValueError(f'npix must be no larger than {MAX_PUPIL_NPIX}, got {npix}. '+
+                                  'Larger sizes become computationally infeasible')
+            npix = int(npix)
+        self._pupil_npix = npix
+
+    def _apply_pupil_sampling(self, pupil_transmission, transmission_index, opd_map):
+        """Resample pupil transmission and OPD inputs to the configured pupil sampling.
+
+        Returns (pupil_transmission, transmission_index, opd_map), suitable for passing to FITSOpticalElement.
+        Fast path: if no sampling is configured, or the pupil already has the requested size, the inputs are
+        returned unchanged without any file reads of data or resampling.
+        """
+        npix = self._pupil_npix
+        if npix is None or utils.fits_source_npix(pupil_transmission) == npix:
+            return pupil_transmission, transmission_index, opd_map
+
+        pupil_transmission = utils.resampled_hdulist(pupil_transmission, transmission_index, npix, clip=(0, 1))
+        transmission_index = None
+
+        if opd_map is not None and not isinstance(opd_map, poppy.OpticalElement):
+            opd_index = None
+            if isinstance(opd_map, tuple):
+                opd_map, opd_index = opd_map
+            if utils.fits_source_npix(opd_map) != npix:
+                opd_map = utils.resampled_hdulist(opd_map, opd_index, npix)
+            elif opd_index is not None:
+                opd_map = (opd_map, opd_index)
+        return pupil_transmission, transmission_index, opd_map
 
     @property
     def image_mask(self):
@@ -604,6 +657,9 @@ class SpaceTelescopeInstrument(poppy.instrument.Instrument):
             transmission_index = (self._pupil_datacube_index
                                   if hasattr(self, '_pupil_datacube_index')
                                   else None)
+            pupil_transmission, transmission_index, opd_map = self._apply_pupil_sampling(
+                pupil_transmission, transmission_index, opd_map
+            )
             # ---- apply pupil intensity and OPD to the optical model
             pupil_optic = poppy.FITSOpticalElement(
                 name='{} Entrance Pupil'.format(self.telescope),
@@ -977,6 +1033,12 @@ class JWInstrument(SpaceTelescopeInstrument):
             )
 
         return pupil_optic
+
+    def configure_pupil_sampling(self, npix=None):
+        """Not yet supported for JWST instruments, whose OTE model requires matching pupil, segment mask and OPD files.
+        See https://stpsf.readthedocs.io/en/latest/jwst_large_psf.html for an alternate way of doing this for JWST sims.
+        """
+        raise NotImplementedError('configure_pupil_sampling is not yet implemented for JWST instruments.')
 
     @SpaceTelescopeInstrument.aperturename.setter
     def aperturename(self, value):
