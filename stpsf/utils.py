@@ -1,4 +1,5 @@
 import logging
+import functools
 import os
 import re
 import sys
@@ -11,6 +12,7 @@ import astropy.units as u
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy
+import scipy.ndimage
 from astropy.nddata import NDData
 
 from . import conf
@@ -613,6 +615,10 @@ def measure_strehl(HDUlist_or_filename=None, ext=0, slice=0, center=None, displa
     return strehl
 
 
+############################################################################
+# Functions for resampling and rescaling arrays
+
+
 def rescale_interpolate_opd(array, newdim):
     """Interpolates & rescales an input 2D array to any given size.
     Uses scipy.interpolate.RectBivariateSpline
@@ -692,6 +698,78 @@ def border_extrapolate_pad(image, mask):
     image_extrapolated[mask] = image[mask]
 
     return image_extrapolated
+
+
+def fits_source_npix(source):
+    """Number of pixels across the (square) image in a FITS file path or HDUList, reading only the header for paths."""
+    if isinstance(source, fits.HDUList):
+        return source[0].data.shape[-1]
+    return fits.getheader(source, ext=0)['NAXIS1']
+
+
+def _fits_source_slice(source, index):
+    """Return (2D float array, header) from a FITS file path or HDUList, selecting `index` from a datacube."""
+    if isinstance(source, fits.HDUList):
+        data, header = source[0].data, source[0].header
+    else:
+        with fits.open(source) as hdul:
+            data, header = hdul[0].data.copy(), hdul[0].header.copy()
+    if data.ndim == 3:
+        data = data[0 if index is None else index]
+    return np.asarray(data, dtype=float), header
+
+
+@functools.lru_cache(maxsize=8)
+def _resampled_fits_path_cached(path, index, npix):
+    """Cached version of resampling for a FITS file path, since resampling large arrays is slow and the same
+    pupil and OPD files are requested again on every PSF calculation.
+
+    Parameters
+    ----------
+    path : str
+        Path to a FITS file; the primary HDU is read.
+    index : int or None
+        Slice to select if the file contains a datacube
+    npix : int
+        Desired number of pixels across the output
+
+    Returns
+    -------
+    (array, header) : the resampled 2D array and its FITS header, with pixel scale keywords updated. Callers must
+        copy the array before modifying it, since the cached object is shared.
+    """
+    data, header = _fits_source_slice(path, index)
+    return _resample_array(data, header, npix)
+
+
+def _resample_array(data, header, npix):
+    """Resample a square 2D array to npix x npix with a cubic spline, returning (array, header with updated pixel scale).
+
+    Cubic rather than bilinear interpolation is used because bilinear acts as a strong low-pass filter on the pupil,
+    suppressing the PSF halo well inside the Nyquist radius of the original sampling.
+    """
+    factor = npix / data.shape[-1]
+    # grid_mode keeps the array centered, preserving symmetry of the pupil
+    resampled = scipy.ndimage.zoom(data, factor, order=3, mode='nearest', grid_mode=True)
+    header = header.copy()
+    for key in ('PUPLSCAL', 'PIXELSCL'):
+        if key in header:
+            header[key] = header[key] / factor
+    header['HISTORY'] = f'Resampled (cubic spline) from {data.shape[-1]} to {npix} pixels by STPSF'
+    return resampled, header
+
+
+def resampled_hdulist(source, index, npix, clip=None):
+    """Return a new single-extension HDUList for `source` (path or HDUList; datacube slice `index`) at npix x npix."""
+    if isinstance(source, fits.HDUList):
+        data, header = _fits_source_slice(source, index)
+        data, header = _resample_array(data, header, npix)
+    else:
+        data, header = _resampled_fits_path_cached(source, index, npix)
+        data = data.copy()
+    if clip is not None:
+        data = np.clip(data, *clip)
+    return fits.HDUList([fits.PrimaryHDU(data, header=header)])
 
 
 # Helper routines for display customization: ###
