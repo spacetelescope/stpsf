@@ -211,7 +211,10 @@ def test_swapping_modes(wfi=None):
 
         assert wfi.filter == test_filter, fail_str
         assert wfi.mode == test_mode, fail_str
-        assert wfi._current_aberration_file == wfi._aberration_files[test_mode], fail_str
+        expected = roman._load_wfi_detector_aberrations(wfi._aberration_files[test_mode], wfi.detector)
+        actual = wfi._get_aberrations()
+        wavelength = next(iter(expected._wavelength_interpolators.values()))._wavelengths[0]
+        np.testing.assert_array_equal(actual.get_aberration_terms(wavelength), expected.get_aberration_terms(wavelength))
         assert wfi.pupil == test_pupil(wfi), fail_str
 
 
@@ -220,6 +223,8 @@ def test_custom_aberrations():
 
     # Use GRISM0 aberration_file for testing
     test_aberration_file = wfi._aberration_files['GRISM0']
+    expected = roman._load_wfi_detector_aberrations(test_aberration_file, wfi.detector)
+    wavelength = next(iter(expected._wavelength_interpolators.values()))._wavelengths[0]
 
     # Test override
     # -------------
@@ -227,7 +232,9 @@ def test_custom_aberrations():
 
     for fltr in wfi.filter_list:
         wfi.filter = fltr
-        assert wfi._current_aberration_file == test_aberration_file, 'Filter change caused override to fail'
+        actual = wfi._get_aberrations()
+        np.testing.assert_array_equal(actual.get_aberration_terms(wavelength), expected.get_aberration_terms(wavelength))
+        assert not actual._only_focus_varies_with_wavelength
 
     # Test Release Override
     # ---------------------

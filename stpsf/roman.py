@@ -301,7 +301,7 @@ def _read_wfi_aberration_table(filename):
     return ascii.read(filename, encoding='utf-8-sig')
 
 
-def _load_wfi_detector_aberrations(filename, detector_name, aberration_class=FieldDependentAberration):
+def _load_wfi_detector_aberrations(filename, detector_name):
     zernike_table = _read_wfi_aberration_table(filename)
     det_col = 'sca'
     fp_col = 'fov'
@@ -331,35 +331,28 @@ def _load_wfi_detector_aberrations(filename, detector_name, aberration_class=Fie
         n_zernikes = len([c for c in zernike_table.columns
                           if re.match(r'Z\d+', c)])
         single_detector_info = zernike_table[zernike_table[det_col] == number]
-        field_points = set(single_detector_info[fp_col])
-        detector = aberration_class(
+        # Extract variables from table to NumPy arrays, then index by field point to
+        # avoid repeatedly slicing all table columns. Faster at runtime.
+        field_ids = np.asarray(single_detector_info[fp_col])
+        wavelengths = np.asarray(single_detector_info[wave_col])
+        coefficients = np.stack([single_detector_info[f'Z{idx + 1}']
+                                 for idx in range(n_zernikes)], axis=-1)
+        detector = FieldDependentAberration(
             WFI.NPIXELS, WFI.NPIXELS, radius=constants.ROMAN_PUPIL_DIAMETER/2,
             name=f"Field Dependent Aberration, Low+Mid Freq. WFE for WFI{number:02d}"
         )
-        for field_id in field_points:
-            field_point_rows = single_detector_info[single_detector_info[fp_col] == field_id]
-            local_x, local_y = (field_point_rows[0][det_pos_x_col],
-                                field_point_rows[0][det_pos_y_col])
-            interpolator = build_wavelength_dependence(field_point_rows,
-                                                       n_zernikes)
-
+        for field_id in set(field_ids):
+            rows = np.flatnonzero(field_ids == field_id)
+            local_x, local_y = (single_detector_info[det_pos_x_col][rows[0]],
+                                single_detector_info[det_pos_y_col][rows[0]])
+            interpolator = WavelengthDependenceInterpolator(
+                n_wavelengths=len(set(wavelengths[rows])),
+                n_zernikes=n_zernikes
+            )
+            for row in rows:
+                interpolator.set_aberration_terms(wavelengths[row] * conv_wv_to_m, coefficients[row])
             detector.add_field_point(local_x, local_y, interpolator)
         return detector
-
-    def build_wavelength_dependence(rows, n_zernikes):
-        """Build an interpolator object that interpolates `n_zernikes` Zernike
-        terms in wavelength space"""
-        wavelengths = set(rows[wave_col])
-        interpolator = WavelengthDependenceInterpolator(
-            n_wavelengths=len(wavelengths),
-            n_zernikes=n_zernikes
-        )
-        for row in rows:
-            z = np.array([row['Z{}'.format(idx + 1)]
-                          for idx in range(n_zernikes)])
-            interpolator.set_aberration_terms(row[wave_col] * conv_wv_to_m, z)
-
-        return interpolator
 
     detector_id = int(detector_name[3:])
     if detector_id not in set(zernike_table[det_col]):
@@ -789,11 +782,6 @@ class WFI(RomanInstrument):
         # https://roman.ipac.caltech.edu/page/param-db#wfi_imaging
         pixelscale = 110e-3  # arcsec/px
 
-        # Initialize the aberrations for parent SpaceTelescopeInstrument class
-        self._aberration_files = {}
-        self._is_custom_aberration = False
-        self._current_aberration_file = ''
-
         super().__init__('WFI', pixelscale=pixelscale)
 
         # Initialize the pupil controller
@@ -820,9 +808,6 @@ class WFI(RomanInstrument):
         # only when an optical system is requested.
         self._detector_npixels = self.NPIXELS
         self._detectors = {f'WFI{i:02d}': None for i in range(1, 19)}
-        self._si_wfe_class = FieldDependentAberration
-        self._current_aberration_file = self._aberration_files[self.mode]
-
         self._opd_file_dict = {
             det: os.path.join(
                 self._datapath,
@@ -841,26 +826,12 @@ class WFI(RomanInstrument):
         _log.debug('   No optics added for WFI')
         return optsys, False, None
 
-    def _set_aberration_file(self, path):
-        """
-        Select an aberration file. Its data is loaded when an optical system
-        is constructed.
-
-        Parameters
-        ----------
-        path : string
-            The path to the file containing detector aberrations.
-        """
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f'{path} not found.')
-        self._current_aberration_file = path
-
     def _get_aberrations(self):
-        optic = _load_wfi_detector_aberrations(
-            self._current_aberration_file, self.detector, self._si_wfe_class
-        )
+        custom_file = self._aberration_files['custom']
+        aberration_file = custom_file if custom_file is not None else self._aberration_files[self.filter]
+        optic = _load_wfi_detector_aberrations(aberration_file, self.detector)
         optic.field_position = self.detector_position
-        optic._only_focus_varies_with_wavelength = self.filter.startswith('F') and not self._is_custom_aberration
+        optic._only_focus_varies_with_wavelength = self.filter.startswith('F') and custom_file is None
         return optic
 
     def _get_telescope_pupil_and_aberrations(self):
@@ -1010,14 +981,6 @@ class WFI(RomanInstrument):
 
         self._filter = value
 
-        # Update aberrations if self._aberration_files has been initiated (not
-        # empty) and if they haven't been locked by user
-        if self._aberration_files and not self._is_custom_aberration:
-            # identify aberration file for new mode
-            aberration_file = self._aberration_files[self._filter]
-
-            self._current_aberration_file = aberration_file
-
         # Update pupil only if detector was previously loaded
         # ( i.e., skip this step when called by super() )
         if self.detector is not None:
@@ -1099,13 +1062,13 @@ class WFI(RomanInstrument):
         path to that file by running the following:
         >>> from stpsf import roman
         >>> wfi = roman.WFI()
-        >>> print(wfi._aberration_files['imaging'])
+        >>> print(wfi._aberration_files['F146'])
 
         Warning: You should not edit the default files!
         """
-        self._set_aberration_file(aberration_path)
+        if not os.path.isfile(aberration_path):
+            raise FileNotFoundError(f'{aberration_path} not found.')
         self._aberration_files['custom'] = aberration_path
-        self._is_custom_aberration = True
 
     def unlock_aberrations(self):
         """
@@ -1113,9 +1076,9 @@ class WFI(RomanInstrument):
         and selects the default file.
         """
         aberration_path = self._aberration_files[self.mode]
-        self._set_aberration_file(aberration_path)
+        if not os.path.isfile(aberration_path):
+            raise FileNotFoundError(f'{aberration_path} not found.')
         self._aberration_files['custom'] = None
-        self._is_custom_aberration = False
 
     def lock_pupil(self, pupil_path):
         """
