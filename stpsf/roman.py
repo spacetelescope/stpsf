@@ -166,6 +166,11 @@ class FieldDependentAberration(poppy.ZernikeWFE):
         self.pixel_width, self.pixel_height = pixel_width, pixel_height
         self.field_position = pixel_width // 2, pixel_height // 2
         self._wavelength_interpolators = {}
+        self._only_focus_varies_with_wavelength = False
+        self._reference_opd_cache_key = None
+        self._reference_opd = None
+        self._defocus_zernike = None
+        self._reference_focus_coefficient_m = None
         self.pupil_diam = radius * 2.0
         super().__init__(name=name, verbose=True, radius=radius, oversample=oversample, interp_order=interp_order)
 
@@ -179,7 +184,29 @@ class FieldDependentAberration(poppy.ZernikeWFE):
         else:
             wavelength = wave.wavelength
         self.coefficients = self.get_aberration_terms(wavelength) * u.meter
-        return super().get_opd(wave)
+        if (not self._only_focus_varies_with_wavelength or not isinstance(wave, poppy.Wavefront)
+                or not isinstance(wave.wavefront, np.ndarray)
+                or any(hasattr(self, attr) for attr in ('shift_x', 'shift_y', 'rotation'))):
+            return super().get_opd(wave)
+
+        key = (self.field_position, wave.shape, wave.pixelscale.to_value(u.meter / u.pixel),
+               self.radius.to_value(u.meter), self._omit_piston_tip_tilt,
+               wave.wavefront.dtype, poppy.conf.double_precision)
+        if self._reference_opd_cache_key != key:
+            coefficients = self.coefficients
+            reference_opd = super().get_opd(wave)
+            try:
+                self.coefficients = np.array([0, 0, 0, 1]) * u.meter
+                defocus_zernike = super().get_opd(wave)
+            finally:
+                self.coefficients = coefficients
+            self._reference_opd_cache_key = key
+            self._reference_opd = reference_opd
+            self._defocus_zernike = defocus_zernike
+            self._reference_focus_coefficient_m = coefficients[3].to_value(u.meter)
+            return reference_opd.copy()
+        delta_focus = self.coefficients[3].to_value(u.meter) - self._reference_focus_coefficient_m
+        return self._reference_opd + delta_focus * self._defocus_zernike
 
     @property
     def field_position(self):
@@ -201,6 +228,10 @@ class FieldDependentAberration(poppy.ZernikeWFE):
         """Supply a wavelength-space interpolator for a pixel position
         on the detector"""
         self._wavelength_interpolators[(x_pixel, y_pixel)] = interpolator
+        self._reference_opd_cache_key = None
+        self._reference_opd = None
+        self._defocus_zernike = None
+        self._reference_focus_coefficient_m = None
 
     def get_aberration_terms(self, wavelength):
         """Supply the Zernike coefficients for the aberration based on
@@ -829,6 +860,7 @@ class WFI(RomanInstrument):
             self._current_aberration_file, self.detector, self._si_wfe_class
         )
         optic.field_position = self.detector_position
+        optic._only_focus_varies_with_wavelength = self.filter.startswith('F') and not self._is_custom_aberration
         return optic
 
     def _get_telescope_pupil_and_aberrations(self):

@@ -1,6 +1,7 @@
 import os
 
 import numpy as np
+import poppy
 import pytest
 from astropy.table import Table
 from numpy import allclose
@@ -62,6 +63,25 @@ def test_aberration_detector_position_setter():
     assert detector._field_position == valid_pos, (
         'Setting field position through setter did not ' 'update private `_field_position` value'
     )
+
+
+def test_imaging_aberration_opd_reuse():
+    detector = roman.FieldDependentAberration(10, 10)
+    for position, offset in [((2, 2), 0), ((8, 8), 3e-9)]:
+        interpolator = roman.WavelengthDependenceInterpolator(2, 5)
+        interpolator.set_aberration_terms(1e-6, np.array([0, 0, 0, 1e-8, 2e-8 + offset]))
+        interpolator.set_aberration_terms(2e-6, np.array([0, 0, 0, 2e-8, 2e-8 + offset]))
+        detector.add_field_point(*position, interpolator)
+
+    for position, npix, wavelength in [((2, 2), 32, 1e-6), ((2, 2), 32, 1.5e-6),
+                                       ((8, 8), 32, 1.5e-6), ((8, 8), 48, 2e-6)]:
+        detector.field_position = position
+        wave = poppy.Wavefront(wavelength=wavelength, npix=npix, diam=2)
+        detector._only_focus_varies_with_wavelength = False
+        expected = detector.get_opd(wave)
+        detector._only_focus_varies_with_wavelength = True
+        actual = detector.get_opd(wave)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-21)
 
 
 def test_WFI_fwhm():
