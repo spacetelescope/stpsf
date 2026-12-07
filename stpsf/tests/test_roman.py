@@ -156,7 +156,7 @@ def test_WFI_detector_position_setter():
     wfi.detector = 'WFI01'
     valid_pos = (4000, 1000)
     wfi.detector_position = valid_pos
-    assert wfi._detectors[wfi._detector].field_position == valid_pos, (
+    assert wfi._get_aberrations().field_position == valid_pos, (
         'Setting field position through Instrument.detector_position did not update field_position '
         "for the detector's aberration optic"
     )
@@ -218,7 +218,7 @@ def test_custom_aberrations():
 
 def test_WFI_limits_interpolation_range():
     wfi = roman.WFI()
-    det = wfi._detectors['WFI01']
+    det = wfi._get_aberrations()
     det.get_aberration_terms(1.29e-6)
     det.field_position = (0, 0)
     det.get_aberration_terms(1.29e-6)
