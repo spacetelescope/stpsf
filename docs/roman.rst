@@ -171,6 +171,34 @@ STPSF applies all of these "real world" effects to the final two extensions of a
 calculated PSF's FITS HDUList. (As written earlier in this page, geometric
 distortion effects cannot be toggled off in the WFI model.)
 
+Very wide PSFs and pupil sampling
+---------------------------------
+
+The pupil and high-frequency wavefront error maps are provided at 1024 pixels
+across. PSFs spanning more than roughly 1000 detector pixels can therefore show
+aliasing artifacts. A warning message will be displayed to alert the user if a
+calculation creates a PSF large enough to encounter aliasing. To avoid this,
+resample the pupil to a larger power of 2 (up to 16384) before calculating;
+this can be done by invoking the `configure_pupil_sampling` method.  The pupil
+transmission and high-frequency OPD maps will be interpolated (cubic spline), and
+the Zernike-based wavefront error will be computed, onto that requested size::
+
+   >>> wfi = roman.WFI()
+   >>> wfi.configure_pupil_sampling(4096)
+   >>> psf = wfi.calc_psf(fov_pixels=4096, oversample=1)
+   >>> wfi.configure_pupil_sampling(None)  # restore the native sampling
+
+Memory use and computation time grow rapidly with the sampling, so use the smallest value that
+avoids aliasing at your field of view.
+
+.. note::
+   Resampling interpolates the existing 1024 pixel pupil and OPD maps; it cannot add spatial
+   information that is not present in those input files. Increasing the sampling removes the
+   worst of the aliasing wrap-around, but some residual aliasing artifacts remain, such as faint
+   spurious offset diagonal spikes at large radii, and the PSF at angles beyond the Nyquist limit of the original
+   pupil files (about 58 arcsec at 1.3 microns, scaling with wavelength) should be treated as approximate.
+   Fully eliminating this would require pupil and OPD maps natively computed at higher sampling.
+
 Example: Computing the PSF difference between opposite corners of the WFI field of view
 -----------------------------------------------------------------------------------------
 

@@ -493,6 +493,8 @@ class RomanInstrument(stpsf_core.SpaceTelescopeInstrument):
         result[0].header['DETXPIXL'] = (self.detector_position[0], 'X pixel position (for field dependent aberrations)')
         result[0].header['DETYPIXL'] = (self.detector_position[1], 'Y pixel position (for field dependent aberrations)')
         result[0].header['DETECTOR'] = (self.detector, 'Detector selected')
+        if self._pupil_npix is not None:
+            result[0].header['PUPLNPIX'] = (self._pupil_npix, 'Pupil resampled to this many pixels across')
 
     def _calc_psf_format_output(self, result, options):
         """

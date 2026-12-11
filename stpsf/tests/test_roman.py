@@ -302,3 +302,55 @@ def test_sci_xy_to_fp():
     for (x, y), fp in corner_data:
         assert roman._wfi_sci_xy_to_fp(x, y) == fp  # test xy->fp
         assert roman._wfi_sci_xy_to_fp(*roman._wfi_fp_to_sci_xy(fp)) == fp , f'round trip error for fp {fp}'  # test round trip
+
+
+def test_configure_pupil_sampling_validation():
+    wfi = roman.WFI()
+    for bad_npix, error in [(1000, ValueError), (32768, ValueError), (2048.0, TypeError), ('a', TypeError)]:
+        with pytest.raises(error):
+            wfi.configure_pupil_sampling(bad_npix)
+    assert wfi._pupil_npix is None
+
+
+def test_configure_pupil_sampling_native_fast_path(monkeypatch):
+    """With default or native sampling, no resampling should happen at all"""
+    from stpsf import utils
+
+    def fail(*args, **kwargs):
+        raise AssertionError('resampling should not be invoked')
+
+    monkeypatch.setattr(utils, 'resampled_hdulist', fail)
+    wfi = roman.WFI()
+    wfi.get_optical_system()
+    wfi.configure_pupil_sampling(1024)
+    wfi.get_optical_system()
+
+
+def test_configure_pupil_sampling_resamples_pupil_and_opd():
+    wfi = roman.WFI()
+    wfi.filter = 'F129'
+    native = wfi.get_optical_system().planes[0]
+
+    wfi.configure_pupil_sampling(2048)
+    pupil = wfi.get_optical_system().planes[0]
+    assert pupil.amplitude.shape == (2048, 2048)
+    assert pupil.opd.shape == (2048, 2048)
+    assert np.isclose(pupil.pixelscale.value, native.pixelscale.value / 2)
+
+    area = lambda p: p.amplitude.sum() * p.pixelscale.value ** 2
+    assert np.isclose(area(pupil), area(native), rtol=0.01)
+    rms = lambda p: p.opd[p.amplitude > 0.5].std()
+    assert np.isclose(rms(pupil), rms(native), rtol=0.02)
+
+    wfi.configure_pupil_sampling(None)
+    assert wfi.get_optical_system().planes[0].amplitude.shape == (1024, 1024)
+
+
+def test_configure_pupil_sampling_psf():
+    """Use a cheap downsampled pupil (512) so the PSF check stays fast in CI"""
+    wfi = roman.WFI()
+    wfi.filter = 'F129'
+    wfi.configure_pupil_sampling(512)
+    psf_fine = wfi.calc_psf(monochromatic=1.29e-6, fov_pixels=64, oversample=2)
+    assert psf_fine[0].header['PUPLNPIX'] == 512
+    assert np.isfinite(psf_fine[0].data).all() and np.isclose(psf_fine[0].data.sum(), 1, rtol=0.05)
