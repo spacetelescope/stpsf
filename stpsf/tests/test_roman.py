@@ -1,6 +1,7 @@
 import os
 
 import numpy as np
+import poppy
 import pytest
 from astropy.table import Table
 from numpy import allclose
@@ -62,6 +63,25 @@ def test_aberration_detector_position_setter():
     assert detector._field_position == valid_pos, (
         'Setting field position through setter did not ' 'update private `_field_position` value'
     )
+
+
+def test_imaging_aberration_opd_reuse():
+    detector = roman.FieldDependentAberration(10, 10)
+    for position, offset in [((2, 2), 0), ((8, 8), 3e-9)]:
+        interpolator = roman.WavelengthDependenceInterpolator(2, 5)
+        interpolator.set_aberration_terms(1e-6, np.array([0, 0, 0, 1e-8, 2e-8 + offset]))
+        interpolator.set_aberration_terms(2e-6, np.array([0, 0, 0, 2e-8, 2e-8 + offset]))
+        detector.add_field_point(*position, interpolator)
+
+    for position, npix, wavelength in [((2, 2), 32, 1e-6), ((2, 2), 32, 1.5e-6),
+                                       ((8, 8), 32, 1.5e-6), ((8, 8), 48, 2e-6)]:
+        detector.field_position = position
+        wave = poppy.Wavefront(wavelength=wavelength, npix=npix, diam=2)
+        detector._only_focus_varies_with_wavelength = False
+        expected = detector.get_opd(wave)
+        detector._only_focus_varies_with_wavelength = True
+        actual = detector.get_opd(wave)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-21)
 
 
 def test_WFI_fwhm():
@@ -156,7 +176,7 @@ def test_WFI_detector_position_setter():
     wfi.detector = 'WFI01'
     valid_pos = (4000, 1000)
     wfi.detector_position = valid_pos
-    assert wfi._detectors[wfi._detector].field_position == valid_pos, (
+    assert wfi._get_aberrations().field_position == valid_pos, (
         'Setting field position through Instrument.detector_position did not update field_position '
         "for the detector's aberration optic"
     )
@@ -191,7 +211,10 @@ def test_swapping_modes(wfi=None):
 
         assert wfi.filter == test_filter, fail_str
         assert wfi.mode == test_mode, fail_str
-        assert wfi._current_aberration_file == wfi._aberration_files[test_mode], fail_str
+        expected = roman._load_wfi_detector_aberrations(wfi._aberration_files[test_mode], wfi.detector)
+        actual = wfi._get_aberrations()
+        wavelength = next(iter(expected._wavelength_interpolators.values()))._wavelengths[0]
+        np.testing.assert_array_equal(actual.get_aberration_terms(wavelength), expected.get_aberration_terms(wavelength))
         assert wfi.pupil == test_pupil(wfi), fail_str
 
 
@@ -200,6 +223,8 @@ def test_custom_aberrations():
 
     # Use GRISM0 aberration_file for testing
     test_aberration_file = wfi._aberration_files['GRISM0']
+    expected = roman._load_wfi_detector_aberrations(test_aberration_file, wfi.detector)
+    wavelength = next(iter(expected._wavelength_interpolators.values()))._wavelengths[0]
 
     # Test override
     # -------------
@@ -207,7 +232,9 @@ def test_custom_aberrations():
 
     for fltr in wfi.filter_list:
         wfi.filter = fltr
-        assert wfi._current_aberration_file == test_aberration_file, 'Filter change caused override to fail'
+        actual = wfi._get_aberrations()
+        np.testing.assert_array_equal(actual.get_aberration_terms(wavelength), expected.get_aberration_terms(wavelength))
+        assert not actual._only_focus_varies_with_wavelength
 
     # Test Release Override
     # ---------------------
@@ -218,7 +245,7 @@ def test_custom_aberrations():
 
 def test_WFI_limits_interpolation_range():
     wfi = roman.WFI()
-    det = wfi._detectors['WFI01']
+    det = wfi._get_aberrations()
     det.get_aberration_terms(1.29e-6)
     det.field_position = (0, 0)
     det.get_aberration_terms(1.29e-6)
