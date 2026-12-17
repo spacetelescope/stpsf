@@ -1150,19 +1150,23 @@ def filter_opdtable_for_daterange(start_date, end_date, opdtable):
     This includes the last measurement in the prior time range too (if applicable), so we can compute a delta
     to the first one
     """
-    # Start a little early, such that we are going to have at least 1 WFS before the start date
-    pre_start_date = astropy.time.Time(start_date) - astropy.time.TimeDelta(4 * u.day)
-    opdtable = stpsf.mast_wss.filter_opd_table(opdtable, start_time=pre_start_date, end_time=end_date)
-    if len(opdtable) == 0:
+    start_date = astropy.time.Time(start_date)
+    end_date = astropy.time.Time(end_date)
+    mjds = np.asarray(opdtable['date_obs_mjd'].value)
+
+    in_range = stpsf.mast_wss.filter_opd_table(opdtable, start_time=start_date, end_time=end_date)
+    if len(in_range) == 0:
         raise ValueError('The opdtable is empty for this date range.')
 
-    # Trim the table to have 1 and only 1 precursor measurement -
-    # we'll use this to compute the drift for the first WFS in the time period
-    is_pre = [astropy.time.Time(row['date']) < start_date for row in opdtable]
-    opdtable['is_pre'] = is_pre
-    opdtable = opdtable[np.sum(is_pre) - 1:]
+    # Include 1 and only 1 precursor measurement - the most recent one before the start date, however long
+    # before that was - which we use to compute the drift for the first WFS in the time period
+    prior = np.flatnonzero(mjds <= start_date.mjd)
+    if len(prior) > 0:
+        latest_prior = prior[np.argmax(mjds[prior])]
+        in_range = astropy.table.vstack([opdtable[[latest_prior]], in_range], metadata_conflicts='silent')
 
-    return opdtable
+    in_range['is_pre'] = [astropy.time.Time(row['date']) < start_date for row in in_range]
+    return in_range
 
 
 def filter_opdtable_for_month(year, mon, opdtable, shift_dates_offset=None):
@@ -1401,7 +1405,7 @@ def monthly_trending_plot(year, month, verbose=True, instrument='NIRCam', filter
     for sf in subfigs:
         sf.set_facecolor('none')  # work around display issue that was hiding the connection patches
 
-    min_n_im_axes = 12
+    min_n_im_axes = 7
     im_axes = subfigs[0].subplots(
         3,
         max(npoints, min_n_im_axes),
@@ -1459,7 +1463,7 @@ def monthly_trending_plot(year, month, verbose=True, instrument='NIRCam', filter
         axes[1].plot(dates_array.plot_date,
             (ees_at_rad - median_ee) / median_ee,
             ls='-',
-            marker='o', 
+            marker='o',
             color=color,
             label=f'$\\Delta$EE within {ee_rad:.2f} arcsec ({ee_npix} pix)',)
 
@@ -1553,7 +1557,7 @@ def monthly_trending_plot(year, month, verbose=True, instrument='NIRCam', filter
             # Draw this for all sensing instances pre-move, but no need to repeat for any post-correction sensing
             cp = ConnectionPatch(
                 [0.5, 0],
-                (dates_array[i].plot_date, ax0ymax),
+                (dates_array[i].to_datetime(), ax0ymax),  # datetime, not float: floats misplace on date axes (mpl 3.11)
                 coordsA='axes fraction',
                 coordsB='data',
                 axesA=im_axes[2, plot_index],
@@ -2182,7 +2186,7 @@ def nrc_ta_image_comparison(visitid, verbose=False, show_centroids=False):
 
     # Make a matching sim
     nrc = stpsf.setup_sim_to_match_file(hdul, verbose=False)
-    opdname = '{}-{}-{}.fits'.format(nrc.pupilopd[0].header['CORR_ID'], 
+    opdname = '{}-{}-{}.fits'.format(nrc.pupilopd[0].header['CORR_ID'],
                                  nrc.pupilopd[0].header['APERNAME'],nrc.pupilopd[0].header['GROUP_ID'] )
     if verbose:
         print('Calculating PSF to match that TA image...')
@@ -2425,7 +2429,7 @@ def display_wfs_visit(visitid=None, wl='WLM8', overwrite=False, save=True, verbo
 
     lwhdr = lw_hdul[0].header
 
-    # Make an image 
+    # Make an image
     if verbose:
         print(f"Displaying images from {visitid}")
 
